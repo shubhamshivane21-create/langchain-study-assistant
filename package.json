@@ -1,0 +1,36 @@
+{
+  "name": "langchain-study-assistant",
+  "version": "1.0.0",
+  "description": "TypeScript LangChain AI Study Assistant with Chains, Memory, Agents, and LangSmith Debugging",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "ts-node src/index.ts",
+    "demo:chain": "ts-node src/chains/studyChain.ts",
+    "demo:memory": "ts-node src/memory/chatMemory.ts",
+    "demo:agent": "ts-node src/agents/studyAgent.ts"
+  },
+  "keywords": [
+    "langchain",
+    "typescript",
+    "groq",
+    "langsmith",
+    "ai",
+    "study-assistant"
+  ],
+  "author": "shubhamshivane21-create",
+  "license": "MIT",
+  "dependencies": {
+    "@langchain/core": "^0.3.18",
+    "@langchain/groq": "^0.1.2",
+    "langchain": "^0.3.5",
+    "dotenv": "^16.4.5",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.4",
+    "typescript": "^5.6.2",
+    "ts-node": "^10.9.2"
+  }
+}
