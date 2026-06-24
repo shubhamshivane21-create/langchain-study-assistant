@@ -1,148 +1,154 @@
 // src/agents/studyAgent.ts
-// Demonstrates a LangChain tool-calling agent with conversation memory.
+// Manual tool-calling agent using llm.bindTools() — more reliable than createToolCallingAgent.
 //
 // Concepts shown:
-//   - createToolCallingAgent()   — agent that can pick & call tools
-//   - AgentExecutor              — runs the agent loop (think → act → observe → repeat)
-//   - verbose: true              — prints each reasoning step (mirrors LangSmith traces)
-//   - Chat history               — agent remembers previous turns
+//   - llm.bindTools()        — attaches tools to the LLM
+//   - Manual ReAct loop      — Think → Tool call → Observe → Repeat → Final answer
+//   - ToolMessage            — feeds tool results back to the LLM
+//   - Conversation memory    — maintains chat history across turns
 
-import { createToolCallingAgent, AgentExecutor } from "langchain/agents";
-import {
-  ChatPromptTemplate,
-  MessagesPlaceholder,
-} from "@langchain/core/prompts";
-import { HumanMessage, AIMessage, BaseMessage } from "@langchain/core/messages";
+import { HumanMessage, AIMessage, ToolMessage, BaseMessage, SystemMessage } from "@langchain/core/messages";
 import { llm } from "../llm";
 import { allTools } from "../tools/studyTools";
 
-// ── Agent Prompt ──────────────────────────────────────────────────────────────
-// agent_scratchpad is where the agent writes its intermediate reasoning steps.
-// LangSmith records each step so you can see the full thought process.
+// Bind all tools to the LLM — now it knows what tools are available
+const llmWithTools = llm.bindTools(allTools);
 
-const agentPrompt = ChatPromptTemplate.fromMessages([
-  [
-    "system",
-    `You are AceIQ — a smart, encouraging AI study assistant for engineering students.
+// Build a tool lookup map for fast access by name
+const toolMap = new Map(allTools.map((t) => [t.name, t]));
+
+// System prompt for the agent
+const SYSTEM_MESSAGE = new SystemMessage(
+  `You are AceIQ — a smart, encouraging AI study assistant for engineering students.
 
 Your capabilities (use the right tool when needed):
-  • 🔢 calculator         — solve math, averages, percentages
-  • 📅 get_current_datetime — tell the time, help with scheduling
-  • 📌 get_study_keywords  — key concepts to focus on for any topic
-  • 🗓️  study_planner       — build a Pomodoro study schedule
-  • 📊 exam_readiness_check — assess how prepared a student is
+  • 🔢 calculator            — solve math, averages, percentages
+  • 📅 get_current_datetime  — tell the time, help with scheduling
+  • 📌 get_study_keywords    — key concepts to focus on for any topic
+  • 🗓️  study_planner         — build a Pomodoro study schedule
+  • 📊 exam_readiness_check  — assess how prepared a student is
 
 Guidelines:
   - Always be encouraging and positive
   - Use tools when you need data — don't guess numbers
   - Keep explanations concise but complete
-  - If a student seems stressed, acknowledge it before answering`,
-  ],
-  new MessagesPlaceholder("chat_history"),
-  ["human", "{input}"],
-  new MessagesPlaceholder("agent_scratchpad"), // ← agent's reasoning goes here
-]);
-
-// ── Agent + Executor ──────────────────────────────────────────────────────────
-
-const agent = createToolCallingAgent({
-  llm,
-  tools: allTools,
-  prompt: agentPrompt,
-});
-
-/**
- * AgentExecutor runs the ReAct loop:
- *   Think → Pick tool → Call tool → Observe result → Think again → Final answer
- *
- * verbose: true  — logs each step to the console AND to LangSmith
- * maxIterations  — safety cap on the loop (prevents infinite loops)
- */
-const agentExecutor = new AgentExecutor({
-  agent,
-  tools: allTools,
-  verbose: true,       // Set false to hide step-by-step logs
-  maxIterations: 6,
-  returnIntermediateSteps: true, // Exposes tool calls in the result object
-});
+  - If a student seems stressed, acknowledge it before answering`
+);
 
 // Per-session conversation memory
 const agentHistory: BaseMessage[] = [];
 
-// ── Public API ────────────────────────────────────────────────────────────────
+// ── Agent Loop ────────────────────────────────────────────────────────────────
 
 /**
- * Run the agent with the given input.
- * Returns the final answer string.
+ * Runs the manual ReAct agent loop:
+ *   1. Send messages to LLM (with tools bound)
+ *   2. If LLM wants to call a tool → execute it → add result → repeat
+ *   3. If no tool call → return final answer
  */
 export async function runAgent(input: string): Promise<string> {
-  const result = await agentExecutor.invoke({
-    input,
-    chat_history: agentHistory,
-  });
+  // Build full message list: system + history + new user message
+  const messages: BaseMessage[] = [
+    SYSTEM_MESSAGE,
+    ...agentHistory,
+    new HumanMessage(input),
+  ];
 
-  // Update memory with this turn
-  agentHistory.push(new HumanMessage(input));
-  agentHistory.push(new AIMessage(result.output as string));
+  let iterations = 0;
+  const maxIterations = 6;
 
-  return result.output as string;
+  while (iterations < maxIterations) {
+    iterations++;
+
+    // Call LLM (with tools available)
+    const response = await llmWithTools.invoke(messages);
+    messages.push(response);
+
+    const toolCalls = response.tool_calls ?? [];
+
+    // No tool calls → LLM gave a final answer
+    if (toolCalls.length === 0) {
+      const finalAnswer =
+        typeof response.content === "string"
+          ? response.content
+          : JSON.stringify(response.content);
+
+      // Save this turn to memory
+      agentHistory.push(new HumanMessage(input));
+      agentHistory.push(new AIMessage(finalAnswer));
+
+      return finalAnswer;
+    }
+
+    // Execute each requested tool call
+    for (const toolCall of toolCalls) {
+      const tool = toolMap.get(toolCall.name);
+
+      if (!tool) {
+        const errMsg = `Tool "${toolCall.name}" not found.`;
+        console.log(`  ⚠️  ${errMsg}`);
+        messages.push(
+          new ToolMessage({ content: errMsg, tool_call_id: toolCall.id ?? "" })
+        );
+        continue;
+      }
+
+      console.log(`\n  🔧  Using tool: ${toolCall.name}`);
+      console.log(`      Args: ${JSON.stringify(toolCall.args)}`);
+
+      try {
+        const result = await tool.invoke(toolCall.args as Record<string, unknown>);
+        const resultStr = typeof result === "string" ? result : JSON.stringify(result);
+
+        console.log(`      Result: ${resultStr.slice(0, 120)}${resultStr.length > 120 ? "…" : ""}`);
+
+        messages.push(
+          new ToolMessage({
+            content: resultStr,
+            tool_call_id: toolCall.id ?? "",
+          })
+        );
+      } catch (err) {
+        const errMsg = `Tool error: ${err instanceof Error ? err.message : String(err)}`;
+        messages.push(
+          new ToolMessage({ content: errMsg, tool_call_id: toolCall.id ?? "" })
+        );
+      }
+    }
+  }
+
+  return "I hit the maximum reasoning steps. Please try rephrasing your question.";
 }
 
-/** How many tool calls were made in the last session */
 export function getAgentStats() {
-  return {
-    historyLength: agentHistory.length,
-    turns: agentHistory.length / 2,
-  };
+  return { turns: agentHistory.length / 2 };
 }
 
 // ── Demo ─────────────────────────────────────────────────────────────────────
 
 async function runAgentDemo() {
   console.log("═".repeat(60));
-  console.log("  🤖  AGENT DEMO — Tool-Calling Agent with Memory");
-  console.log("  📡  LangSmith traces every step in real time");
+  console.log("  🤖  AGENT DEMO — Manual Tool-Calling Agent");
   console.log("═".repeat(60));
 
   const queries = [
-    // Tool: get_current_datetime
     "What time is it right now?",
-
-    // Tool: study_planner
     "I have 90 minutes to study for my Algorithms exam. Make me a study plan.",
-
-    // Tool: get_study_keywords
     "What key concepts should I focus on for graphs?",
-
-    // Tool: calculator
     "My test scores are 85, 92, and 78. What's my average?",
-
-    // Tool: exam_readiness_check  (uses context from previous message)
     "I know 6 out of 10 graph concepts. Am I ready for the exam?",
-
-    // No tool needed — just LLM reasoning + memory
-    "Give me a quick summary of everything we discussed today.",
   ];
 
   for (let i = 0; i < queries.length; i++) {
-    const q = queries[i];
     console.log(`\n${"─".repeat(60)}`);
-    console.log(`👤  Student [Q${i + 1}]: ${q}`);
+    console.log(`👤  Student [Q${i + 1}]: ${queries[i]}`);
     console.log("─".repeat(60));
-
-    try {
-      const answer = await runAgent(q);
-      console.log(`\n🤖  AceIQ: ${answer}\n`);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`❌  Error: ${msg}`);
-    }
+    const answer = await runAgent(queries[i]);
+    console.log(`\n🤖  AceIQ: ${answer}\n`);
   }
 
-  const stats = getAgentStats();
   console.log("═".repeat(60));
-  console.log(`📊  Session stats: ${stats.turns} turns | ${stats.historyLength} messages in memory`);
-  console.log("✅  Agent demo complete! Open LangSmith to see the traces.");
+  console.log("✅  Agent demo complete! Check LangSmith for traces.");
   console.log("═".repeat(60) + "\n");
 }
 
